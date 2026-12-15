@@ -31,9 +31,25 @@ def snapshot():
                 fail=number(Path("/sys/power/suspend_stats/fail")))
 
 
+def control(path, value):
+    try:
+        with path.open("w") as stream:
+            stream.write(value + "\n")
+    except OSError as error:
+        raise OSError(error.errno, f"{path} rejected {value!r}: {error.strerror}") from error
+
+
 def append(path, line):
-    with path.open("a") as stream:
-        stream.write(line + "\n")
+    # Python open("a") seeks to EOF. tracefs seq_files reject SEEK_END.
+    data = (line + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError("short tracefs write")
+    except OSError as error:
+        raise OSError(f"{path} rejected {line!r}: {error}") from error
+    finally:
+        os.close(fd)
 
 
 def capture(output):
@@ -44,9 +60,9 @@ def capture(output):
         instance.mkdir()
         cleanup.callback(instance.rmdir)
         switch = instance / "tracing_on"
-        switch.write_text("0")
-        (instance / "trace_clock").write_text("boot")
-        (instance / "buffer_size_kb").write_text("2048")
+        control(switch, "0")
+        control(instance / "trace_clock", "boot")
+        control(instance / "buffer_size_kb", "2048")
         for name, definition in PROBES.items():
             event = f"{group}/{name}"
             append(probes, f"p:{event} {definition}")
@@ -54,14 +70,17 @@ def capture(output):
         for event in [group, "power/suspend_resume", "power/wakeup_source_activate",
                       "power/wakeup_source_deactivate"]:
             enable = instance / "events" / event / "enable"
-            enable.write_text("1")
-            cleanup.callback(enable.write_text, "0")
+            control(enable, "1")
+            cleanup.callback(control, enable, "0")
 
+        if output is None:
+            return
+        output.mkdir(mode=0o700)
         before = snapshot()
-        switch.write_text("1")
-        cleanup.callback(switch.write_text, "0")
+        control(switch, "1")
+        cleanup.callback(control, switch, "0")
         input("Armed. Suspend normally, then press Enter after waking. ")
-        switch.write_text("0")
+        control(switch, "0")
         after = snapshot()
         (output / "power.json").write_text(json.dumps(dict(before=before, after=after), indent=2) + "\n")
         trace = (instance / "trace").read_text()
@@ -87,13 +106,12 @@ def validate(before, after, trace, stats):
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        sys.exit("usage: linux.py NEW_OUTPUT_DIRECTORY")
-    output = Path(sys.argv[1])
+        sys.exit("usage: linux.py --check | NEW_OUTPUT_DIRECTORY")
+    output = None if sys.argv[1] == "--check" else Path(sys.argv[1])
     try:
         if b"apple,t6000" not in Path("/sys/firmware/devicetree/base/compatible").read_bytes().split(b"\0"):
             sys.exit("Expected T6000 (M1 Pro)")
-        output.mkdir(mode=0o700)
         capture(output)
     except (OSError, ValueError, EOFError) as error:
         sys.exit(f"Capture failed: {error}")
-    print(f"Saved one suspend cycle in {output}")
+    print("Trace setup and cleanup passed" if output is None else f"Saved one suspend cycle in {output}")

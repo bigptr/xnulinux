@@ -1,3 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # what running the tests leaves behind
 __pycache__/
+
+# Local Asahi sleep captures (SMC messages and device identifiers)
+/sleep-[0-9]*/
+/mac-[0-9]*/

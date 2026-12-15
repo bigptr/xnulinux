@@ -9,7 +9,12 @@ Keep captures private. They can include device identifiers, SMC replies and gues
 
 From the checkout in an interactive terminal, with the Mac unplugged and work saved, run
 
+    sudo python3 tools/asahi/sleep/linux.py --check
     sudo python3 tools/asahi/sleep/linux.py sleep-01
+
+The first command registers, enables and removes the events with recording off. It does not
+create an output directory. If a tracefs write fails, the error identifies the control and
+value. The second command takes a new directory name for the capture.
 
 Wait for “Armed”, suspend normally, wake the Mac and press Enter. Stay unplugged throughout.
 The output directory must be new. Root is needed for tracefs. The script uses a private instance
@@ -30,6 +35,26 @@ Collect a short cycle first to check for buffer loss. The private buffer is 2 Mi
   unplugged run, approximate average watts as
   `(before.energy_uwh - after.energy_uwh) * 3600000 / (after.boot_ns - before.boot_ns)`.
   This includes time spent awake at either end. AC samples only cover those two instants.
+
+## Native macOS with one computer
+
+Boot the normal macOS installation from startup options. There is no need to change the default
+boot volume. From Terminal, unplugged, record the battery before closing the lid.
+
+    umask 077
+    mkdir ~/sleep-mac-01 && cd ~/sleep-mac-01
+    date -u > before.txt
+    pmset -g batt >> before.txt
+
+After waking, in the same terminal, record the battery again and save the power log.
+
+    date -u > after.txt
+    pmset -g batt >> after.txt
+    pmset -g log > power.log
+
+Compare the Sleep, DarkWake and Wake entries for that interval with the Linux run. Use the
+same peripherals and similar durations. This measures symptoms. It cannot show raw register
+writes. The hosted macOS disk running inside Linux cannot control this Mac's physical suspend.
 
 ## macOS under m1n1
 

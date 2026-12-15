@@ -4,6 +4,7 @@ cd "$(dirname "$0")/../../tools/asahi/sleep" || exit 1
 python3 -B - <<'PY'
 import io
 import json
+import os
 import runpy
 import tempfile
 import unittest
@@ -61,6 +62,33 @@ class SleepTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 linux.validate(before, end, text, counters)
 
+    def test_control_error(self):
+        with patch.object(Path, "open", side_effect=OSError(22, "Invalid argument")):
+            with self.assertRaisesRegex(OSError, "trace_clock rejected 'boot'"):
+                linux.control(self.root / "trace_clock", "boot")
+
+    def test_probe_append_without_seek(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        with patch.object(os, "open", return_value=write_fd) as opened:
+            linux.append(self.root / "kprobe_events", "-:group/event")
+        opened.assert_called_once_with(self.root / "kprobe_events", os.O_WRONLY | os.O_APPEND)
+        self.assertEqual(os.read(read_fd, 128), b"-:group/event\n")
+
+    def test_check(self):
+        (self.root / "instances").mkdir()
+        with patch.object(linux, "TRACE", self.root), patch.object(linux, "control") as control, \
+             patch.object(linux, "append") as append, \
+             patch.object(linux, "snapshot", side_effect=AssertionError("unexpected capture")):
+            linux.capture(None)
+        self.assertEqual(list((self.root / "instances").iterdir()), [])
+        writes = [c.args[1] for c in control.call_args_list if c.args[0].name == "tracing_on"]
+        self.assertEqual(writes, ["0"])
+        probes = [c.args[1] for c in append.call_args_list]
+        self.assertEqual(len(probes), 2 * len(linux.PROBES))
+        self.assertEqual(probes[len(linux.PROBES):],
+                         ["-" + s.split()[0][1:] for s in reversed(probes[:len(linux.PROBES)])])
+
     def test_partial_registration_cleanup(self):
         (self.root / "instances").mkdir()
         calls = []
@@ -71,7 +99,7 @@ class SleepTest(unittest.TestCase):
 
         # Model tracefs virtual files, which disappear when the instance is removed.
         with patch.object(linux, "TRACE", self.root), patch.object(linux, "append", register), \
-             patch.object(Path, "write_text", return_value=1), self.assertRaisesRegex(OSError, "refused"):
+             patch.object(linux, "control"), self.assertRaisesRegex(OSError, "refused"):
             linux.capture(self.root)
         self.assertEqual(list((self.root / "instances").iterdir()), [])
         self.assertEqual(len(calls), 4)
