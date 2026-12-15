@@ -4,6 +4,7 @@ cd "$(dirname "$0")/../../tools/asahi/sleep" || exit 1
 python3 -B - <<'PY'
 import io
 import json
+import lzma
 import os
 import runpy
 import struct
@@ -17,6 +18,7 @@ from unittest.mock import Mock, patch
 import idle
 import linux
 import macos
+import replay
 
 
 class IdleTest(unittest.TestCase):
@@ -45,6 +47,104 @@ class IdleTest(unittest.TestCase):
             ("CYC_OVRD", "read", [0]), ("CYC_OVRD", "write", [4]),
             ("ACC_OVRD", "read", [8]), ("ACC_OVRD", "write", [12]),
         ])
+
+
+    def test_boot_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / "firmware/devicetree/base"
+            for prop in ("compatible", "chosen/asahi,iboot2-version", "chosen/asahi,os-fw-version",
+                         "chosen/asahi,m1n1-stage1-version",
+                         "chosen/asahi,m1n1-stage2-version", "chosen/u-boot,version"):
+                (tree / prop).parent.mkdir(parents=True, exist_ok=True)
+                (tree / prop).write_bytes(b"one\0two\0")
+            for prop in ("power/mem_sleep", "devices/system/cpu/cpuidle/current_driver"):
+                (root / prop).parent.mkdir(parents=True, exist_ok=True)
+                (root / prop).write_text("test\n")
+            for i in (0, 1):
+                cpu = tree / f"cpus/cpu@{i}"
+                cpu.mkdir(parents=True)
+                (cpu / "enable-method").write_bytes(b"spin-table\0")
+                (cpu / "cpu-release-addr").write_bytes(i.to_bytes(8, "big"))
+            modules = root / "modules"
+            modules.write_text("test_module 1 0 - Live 0\n")
+            module = root / "test-module.ko.xz"
+            data = bytearray(64)
+            data[:6] = b"\x7fELF\x02\x01"
+            data[16:20] = b"\x01\x00\xb7\x00"
+            module.write_bytes(lzma.compress(data + struct.pack("<I", 0xd51df600)))
+            output = io.StringIO()
+            with patch.object(idle, "M1N1", modules), patch.object(idle, "UBOOT", modules), \
+                 patch.object(idle.subprocess, "check_output", return_value=f"{module}\n") as lookup, \
+                 redirect_stdout(output):
+                idle.boot_chain(b"data", "", root, modules)
+                lookup.assert_called_once_with(["modinfo", "-F", "filename", "test_module"], text=True)
+                self.assertIn("compatible  one two", output.getvalue())
+                self.assertIn("zero cpu-release-addr  cpu@0\n", output.getvalue())
+                self.assertIn("test_module +0x40  ACC_OVRD write", output.getvalue())
+                self.assertIn("apple,t6000-sleep node enabled  False", output.getvalue())
+                (tree / "sleep").mkdir()
+                (tree / "sleep/compatible").write_bytes(b"apple,t6000-sleep\0")
+                (tree / "chosen/aurora,s2r-mailbox").write_bytes(bytes(8))
+                idle.boot_chain(b"data", "CONFIG_APPLE_SOC_SLEEP=y\n", root, modules)
+                self.assertIn("aurora,s2r-mailbox present  True", output.getvalue())
+                self.assertIn("apple,t6000-sleep node enabled  True", output.getvalue())
+                self.assertIn("in installed config  True", output.getvalue())
+                module.write_bytes(lzma.compress(bytes(64)))
+                with self.assertRaisesRegex(ValueError, "arm64 kernel module"):
+                    idle.boot_chain(b"data", "", root, modules)
+                lookup.return_value = ""
+                with self.assertRaisesRegex(ValueError, "one file per loaded module"):
+                    idle.boot_chain(b"data", "", root, modules)
+                (cpu / "cpu-release-addr").write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "cpu-release-addr"):
+                    idle.boot_chain(b"data", "", root, modules)
+
+
+class ReplayTest(unittest.TestCase):
+    def test_unknown_code(self):
+        with self.assertRaisesRegex(ValueError, "unrecognized XNU"):
+            replay.fragments(bytes(108), b"", b"")
+
+    def test_traps(self):
+        words = [0xd53df509, 0xd51df509, 0xd53df500]
+        records = [struct.pack("<IIQ", i * 4, word, value)
+                   for i, (word, value) in enumerate(zip(words, (0, 17, 17)))]
+        trace = b"".join(records) + replay.DONE
+        self.assertEqual(replay.decode(trace, words, 0, 0), [
+            (0, "CYC_OVRD", "read", 0), (4, "CYC_OVRD", "write", 17),
+            (8, "CYC_OVRD", "read", 17),
+        ])
+        for bad in (trace[:-1], bytes(8) + trace, records[2] + replay.DONE,
+                    struct.pack("<IIQ", 4, words[0], 0) + replay.DONE):
+            with self.assertRaises(ValueError):
+                replay.decode(bad, words, 0, 0)
+
+    def test_tcg_only(self):
+        words = [0xd53df601, replay.WFI]
+        data = struct.pack("<IIQ", 0, words[0], 19) + replay.DONE
+        with patch.object(replay.subprocess, "run") as build, \
+             patch.object(replay.subprocess, "check_output", return_value=data) as qemu:
+            self.assertEqual(replay.run(words, 0, 1, 0, 19), [(0, "ACC_OVRD", "read", 19)])
+        source = build.call_args_list[0][1]["input"]
+        self.assertTrue(source.endswith(".inst 0xd53df601\nb done\n"))
+        command = qemu.call_args[0][0]
+        self.assertEqual(command[command.index("-accel") + 1], "tcg")
+        self.assertNotIn("-drive", command)
+
+    def test_compare(self):
+        cases = [("XNU deep", [0xd53df601, 0xd51df601, 0xd53df509, 0xd51df509], 0, 1),
+                 ("m1n1 deep", [0xd53df600, 0xd51df600, 0xd53df500, 0xd51df500], 0, 1)]
+        events = [(0, "ACC_OVRD", "read", 0), (4, "ACC_OVRD", "write", 2),
+                  (8, "CYC_OVRD", "read", 0), (12, "CYC_OVRD", "write", 1)]
+        with patch.object(replay, "run", return_value=events) as run, redirect_stdout(io.StringIO()):
+            replay.compare(cases, 0, 0)
+            run.side_effect = [events, events[:3] + [(12, "CYC_OVRD", "write", 0)]]
+            with self.assertRaisesRegex(ValueError, "events differ"):
+                replay.compare(cases, 0, 0)
+            run.side_effect = [events[1:]]
+            with self.assertRaisesRegex(ValueError, "unexpected register events"):
+                replay.compare(cases, 0, 0)
 
 
 class SleepTest(unittest.TestCase):

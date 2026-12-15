@@ -64,6 +64,27 @@ and disassembles `apple_cpu_deep_wfi`. Counts cover aligned words in the built-i
 kernel text. They exclude modules, runtime patching, firmware and coprocessors.
 An instruction match does not establish execution during suspend.
 
+To include the boot chain and the files corresponding to currently loaded
+modules, run the extended check on a Fedora Asahi spin-table boot.
+
+    python3 tools/asahi/sleep/idle.py --boot-chain
+
+It reads the live device tree and suspend choices, then checks the installed
+kernel configuration, Fedora's `/usr/lib64/m1n1/m1n1.bin`,
+`/usr/share/uboot/apple_m1/u-boot-nodtb.bin`, the entire decompressed Image
+and the `.ko.xz` files resolved by `modinfo`. Whole files include data, so
+inspect any matches in disassembly. These files may differ from the bytes
+used at boot. The check cannot see other firmware or live register values.
+
+On J314s the [Aurora T6000 port](https://github.com/aurora-silicon/linux/pull/3534)
+provides a useful comparison. The tool checks for its [kernel option](https://github.com/aurora-silicon/linux/blob/main/drivers/soc/apple/Kconfig),
+an enabled `apple,t6000-sleep` device and the loader's
+[`aurora,s2r-mailbox` property](https://github.com/aurora-silicon/linux/blob/main/drivers/soc/apple/sleep.c).
+The mailbox gives the boot CPU a route back into Linux on wake. These are
+specific to this implementation. Presence alone cannot validate a mailbox
+or prove that suspend works. A zero `cpu-release-addr` for the boot CPU
+is expected in [m1n1's secondary CPU startup](https://github.com/AsahiLinux/m1n1/blob/v1.9.9/src/kboot.c#L595-L624).
+
 ### Interpreting the battery estimate
 
 On this M1 Pro, the remaining-capacity estimate (`energy_now`) repeatedly rose after unplugged
@@ -224,6 +245,50 @@ WFI retention before waiting. The installed Fedora Asahi 7.2.12 kernel's
 `apple_cpu_deep_wfi` sets the WFI mode in CYC_OVRD, leaving the retention
 bit unchanged. There were no direct ACC_OVRD matches in that kernel's text.
 This comparison cannot establish the live values or the cause of battery drain.
+
+### Trace the final register accesses under software emulation
+
+With the prepared k27 Ubuntu snapshot running and SSH ready, run these commands
+on Fedora. Choose an unused capture directory. This step needs the XNU build
+tree in the guest, GNU arm64 binutils on both sides, and QEMU with TCG on
+the host. No hosted macOS boot or root access is needed for this comparison.
+
+    mkdir -m 700 sleep-08
+    tools/dgx-spark/guest/vm.sh -s tools/asahi/sleep/t6000.sh > sleep-08/t6000.bin
+    python3 tools/asahi/sleep/replay.py sleep-08/t6000.bin > sleep-08/replay.txt
+    cat sleep-08/replay.txt
+
+Keep the extracted bytes local. The extractor preprocesses the build tree's
+committed `arm64_prepare_for_sleep` with the T6000 board headers, drops the
+prologue and assembles through the first WFI. It maps Apple's CPU_OVRD and
+ACC_OVRD names to [m1n1's CYC_OVRD and ACC_OVRD encodings](https://github.com/AsahiLinux/m1n1/blob/v1.9.9/src/cpu_regs.h#L530-L541).
+This reconstructs the published source branch. A native macOS trace would
+also be needed to verify which instructions ran on a particular machine.
+
+The comparison accepts only the reviewed instruction sequences from k27,
+Fedora m1n1 v1.9.9 and the Fedora Asahi 7.2.12 idle routine. A digest
+mismatch stops the run because the guest reserves scratch registers and
+depends on the branch targets. The m1n1 case enters the selected
+[`SLEEP_GLOBAL` block](https://github.com/AsahiLinux/m1n1/blob/v1.9.9/src/utils.c#L249-L283)
+with system register access enabled. Linux starts at its first CYC_OVRD read.
+
+Each case runs on a separate software-emulated CPU without disks or network.
+The guest catches undefined register accesses, reads and writes synthetic
+values, and sends offsets, instructions and values over a virtual serial
+port. Each WFI becomes a branch to the guest exit. The tool checks the
+event order, readback and agreement between the two deep paths for three
+inputs. The XNU shallow case selects the other branch of that function.
+Linux calls its light system suspend state [suspend-to-idle](https://docs.kernel.org/admin-guide/pm/sleep-states.html).
+These labels refer to different interfaces.
+
+This experiment stops before hardware sleep. Apple's
+[CPU coordination](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/arm64/cpu.c)
+and [reset handler](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/arm64/start.s)
+are outside the extracted instructions, as are device power, clocks and
+wake sources. Never forward these accesses to the live host. A global sleep
+change while other cores are idling can hang the machine or corrupt memory.
+
+### Guest address space and shutdown
 
 The 10 GiB QEMU virt guest maps `0x40000000` through `0x2bfffffff` as RAM. For
 example, the M1 Pro fabric address `0x28e20c000` falls in that RAM. Accesses to it
