@@ -25,6 +25,11 @@ alarmtimer using the wake-enabled T6000 PMU RTC. Verify that
 `cat /sys/power/mem_sleep` shows **[deep]** before a test. An s2idle-only
 boot cannot be converted by setting a module parameter.
 
+The [J314s trial notes](trial.md) cover the separate Fedora boot entry,
+the loader backup and recovery path, and what would confirm a physical
+resume. The trial has passed a simulated rollback test. Hardware wake
+and battery savings remain unverified.
+
 ## Build and inspect
 
 Use the prepared build tree for the target release and its compiler family.
