@@ -5,6 +5,10 @@ The Linux and m1n1 recorders observe requests on separate boots. Neither initiat
 or replays commands. The QEMU experiment below requests sleep inside hosted macOS.
 Keep captures private. They can include device identifiers, SMC replies and guest console output.
 
+The separate [sleeplyboys kernel module](module/README.md) can request timed
+**physical suspend-to-RAM** on a J314s boot with native T6000 sleep support.
+It refuses the request on a stock s2idle-only boot.
+
 ## Fedora Asahi
 
 From the checkout in an interactive terminal, with the Mac unplugged and work saved, run
