@@ -1,16 +1,17 @@
 From: xnulinux
-Subject: [PATCH] linux64: trace hosted sleep and optionally exercise the root callback
+Subject: [PATCH] linux64: trace the virtual CPUs down to the ARM sleep handoff
 
-With io=0x20000 (kIOLogPMRootDomain), trace sleep requests, policy
-vetoes, phases and the platform handoff through the hosting Linux log.
+For disposable VM tests only. io=0x20000 traces sleep decisions and
+platform entry. The hosted root sometimes misses its powerChangeDone
+override. With that logging enabled, linux64_sleep_force=1 exercises
+the callback on a root power drop. Leave the policy checks intact.
 
-On a hosted arm64 build, IOServicePM reported fPCDFunctionOverride
-clear for the root domain as it finished ON_STATE -> SLEEP_STATE.
-For disposable VM experiments only, linux64_sleep_force=1 notifies
-the scheduler after all processors boot. With the debug bit set it
-also exercises the root callback on a downward state change. Keep
-the parent and driver call checks. The virtual CPU driver cannot
-put a Mac to sleep and the hosted kernel may stop at this point.
+The force option completes CPU registration and continues from the
+empty virtual CPU quiesce callback into ml_arm_sleep. Handle a one-way
+cache in the set/way loop so CPU shutdown can finish. Sample the deep
+sleep argument at the non-Apple assembly entry, park secondary threads
+through the host and end the run on the boot CPU. This does not request
+physical sleep or implement resume.
 ---
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
@@ -58,7 +59,18 @@ put a Mac to sleep and the hosted kernel may stop at this point.
  }
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp
-@@ -4715,8 +4715,21 @@
+@@ -60,7 +60,10 @@
+ // Required for notification instrumentation
+ #include "IOServicePrivate.h"
+ #include "IOServicePMPrivate.h"
+ #include "IOKitKernelInternal.h"
++#include <linux64/linux64.h>
++
++extern "C" unsigned int linux64_sleep_force;
+ 
+ #if USE_SETTLE_TIMER
+ static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
+@@ -4715,8 +4718,20 @@
  				gIOPMTickleGeneration++;
  			}
  
@@ -68,11 +80,10 @@ put a Mac to sleep and the hosted kernel may stop at this point.
 +			bool callPowerChangeDone = fPCDFunctionOverride;
 +			if ((gIOKitDebug & kIOLogPMRootDomain) && IS_ROOT_DOMAIN &&
 +			    (fHeadNoteChangeFlags & kIOPMRootChangeDown) && prevPowerState != fCurrentPowerState) {
-+				int force = 0;
-+				PE_parse_boot_argn("linux64_sleep_force", &force, sizeof(force));
++				bool force = linux64_hook && linux64_sleep_force == 1;
 +				kprintf("PMRD: linux64 sleep override=%d parents=%d force=%d\n",
 +				    (int)fPCDFunctionOverride, (int)fParentsKnowState, force);
-+				callPowerChangeDone |= (force == 1);
++				callPowerChangeDone |= force;
 +			}
 +
  			// inform subclass policy-maker
@@ -88,11 +99,22 @@ put a Mac to sleep and the hosted kernel may stop at this point.
  #include <machine/machine_routines.h>
  #include <IOKit/IOLib.h>
 +#include <IOKit/IOKitDebug.h>
-+#include <pexpert/pexpert.h>
++#include <IOKit/IOPlatformActions.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/pwr_mgt/RootDomain.h>
  #include <IOKit/pwr_mgt/IOPMPrivate.h>
-@@ -196,6 +198,9 @@
+@@ -43,7 +45,10 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeysPrivate.h>
+ #include <IOKit/IOCPU.h>
+ #include "IOKitKernelInternal.h"
++#include <linux64/linux64.h>
++
++extern "C" unsigned int linux64_sleep_force;
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+@@ -196,7 +201,25 @@
  		assert(ml_is_quiescing());
  	}
  #endif /* defined(__arm64__) */
@@ -100,9 +122,25 @@ put a Mac to sleep and the hosted kernel may stop at this point.
 +		kprintf("PMRD: linux64 sleep quiesce cpu=%u\n", (unsigned int)targetCPU->getCPUNumber());
 +	}
  	targetCPU->quiesceCPU();
++
++	/* XnuCPU's empty quiesce callback returns. In a hosted sleep test,
++	 * continue the software transition without a physical PMGR. */
++	if (linux64_hook && linux64_sleep_force == 1 && ml_is_quiescing()) {
++		unsigned int cpu = targetCPU->getCPUNumber();
++		if (cpu == (unsigned int)boot_cpu_id) {
++			kern_return_t result = IOCPURunPlatformQuiesceActions();
++			if (result != KERN_SUCCESS) {
++				panic("linux64 sleep platform quiesce failed: %d", result);
++			}
++		}
++		ml_broadcast_cpu_event(CPU_DOWN, cpu);
++		kprintf("PMRD: linux64 sleep ml_arm_sleep cpu=%u\n", cpu);
++		ml_arm_sleep();
++	}
  }
  
-@@ -304,6 +309,9 @@
+ #if defined(__arm64__)
+@@ -304,6 +327,9 @@
  			currentShutdownTarget = target;
  #endif
  			target->haltCPU();
@@ -112,7 +150,7 @@ put a Mac to sleep and the hosted kernel may stop at this point.
  			processor_sleep(target->getMachProcessor());
  		}
  	}
-@@ -328,6 +336,9 @@
+@@ -328,6 +354,9 @@
  	 * On ARM, we sleep the boot procesor, transitioning to the idle thread
  	 * and its interrupt stack drives the rest of sleep.
  	 */
@@ -124,7 +162,15 @@ put a Mac to sleep and the hosted kernel may stop at this point.
  	ml_set_is_quiescing(false);
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1845,6 +1845,19 @@
+@@ -129,6 +129,7 @@
+ 
+ /* Must be less than cpu_idle_latency to ensure ml_delay_should_spin is true */
+ TUNABLE(uint32_t, yield_delay_us, "yield_delay_us", 0);
++TUNABLE(unsigned int, linux64_sleep_force, "linux64_sleep_force", 0);
+ 
+ extern vm_offset_t   segLOWEST;
+ extern vm_offset_t   segLOWESTTEXT;
+@@ -1845,6 +1846,18 @@
  	 * subsequent registerInterrupt operations and unblock the other cores.
  	 */
  	processor_boot(processor);
@@ -132,8 +178,7 @@ put a Mac to sleep and the hosted kernel may stop at this point.
 +	/* The hosted CPU driver registers processors individually. For the
 +	 * sleep experiment, notify the scheduler after the last boot call
 +	 * returns, as AppleARMSMP does after booting the full set. */
-+	int force = 0;
-+	if (PE_parse_boot_argn("linux64_sleep_force", &force, sizeof(force)) && force == 1) {
++	if (linux64_hook && linux64_sleep_force == 1) {
 +		static unsigned int booted;
 +		unsigned int count = os_atomic_inc(&booted, acq_rel);
 +		if (count == ml_get_cpu_count()) {
@@ -144,3 +189,63 @@ put a Mac to sleep and the hosted kernel may stop at this point.
  #endif /* !USE_APPLEARMSMP */
  
  	return KERN_SUCCESS;
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -178,8 +178,10 @@
+ 	tst		x2, x10			// look for overflow
+ 	b.eq		3b
+ 	bic		x2, x2, x10		// clear set overflow
++	cbz		w11, 6f			// one way: 1 << 32 truncates to zero in w11
+ 	adds		w2, w2, w11		// increment way
+ 	b.cc		2b			// loop
++6:
+ 	dsb		sy			// ensure completion of prior level maintenance
+ 4:
+ 	add		x1, x1, #1
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1176,6 +1176,26 @@
+ 	return getCpuDatap()->cpu_cluster_id;
+ }
+ 
++/* Called from the non-Apple assembly entry with the original argument.
++ * A hosted CPU must return to Linux instead of spinning with IRQs masked. */
++void linux64_sleep_handoff(boolean_t deep_sleep) __attribute__((noreturn));
++void
++linux64_sleep_handoff(boolean_t deep_sleep)
++{
++	cpu_data_t *cdp = getCpuDatap();
++	kprintf("PMRD: linux64 sleep handoff cpu=%u token=0x%x deep=%d boot=%d\n",
++	    (unsigned int)cdp->cpu_number, (unsigned int)cdp->cpu_sleep_token,
++	    deep_sleep, cdp == &BootCpuData);
++	if (cdp == &BootCpuData) {
++		linux64_call2(LINUX64_CALL_HALT, 0, 0);
++		panic("linux64 sleep halt returned");
++	}
++	/* The boot CPU ends the run. Yield to Linux until it does. */
++	for (;;) {
++		linux64_call2(LINUX64_CALL_IDLE, NSEC_PER_SEC, 0);
++	}
++}
++
+ __attribute__((noreturn))
+ void
+ ml_arm_sleep(void)
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -1749,6 +1749,15 @@
+ LEXT(arm64_prepare_for_sleep)
+ 	ARM64_PROLOG
+ 	PUSH_FRAME
++	// Preserve x0 (deep_sleep). Only divert a forced hosted sleep.
++	adrp	x9, _linux64_hook@PAGE
++	ldr		x9, [x9, _linux64_hook@PAGEOFF]
++	cbz		x9, Lwfi_inst
++	adrp	x9, _linux64_sleep_force@PAGE
++	ldr		w9, [x9, _linux64_sleep_force@PAGEOFF]
++	cmp		w9, #1
++	b.ne	Lwfi_inst
++	bl		EXT(linux64_sleep_handoff)
+ Lwfi_inst:
+ 	dsb		sy
+ 	isb		sy

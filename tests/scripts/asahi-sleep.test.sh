@@ -6,6 +6,7 @@ import io
 import json
 import os
 import runpy
+import struct
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -13,8 +14,37 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import idle
 import linux
 import macos
+
+
+class IdleTest(unittest.TestCase):
+    def test_zboot_bounds(self):
+        header = b"MZ\0\0zimg" + struct.pack("<II", 16, 4)
+        self.assertEqual(idle.payload(header + b"dataextra"), b"data")
+        for image in (header[:-1], header + b"bad", bytes(16)):
+            with self.assertRaises(ValueError):
+                idle.payload(image)
+
+    def test_text_and_idle_offsets(self):
+        image = bytes(56) + b"ARM\x64" + bytes(20)
+        symbols = ("1000 T _text\n1010 t apple_cpu_deep_wfi\n"
+                   "1020 t apple_enter_idle\n1040 D _etext\n")
+        self.assertEqual(idle.text_ranges(image, symbols), (image[:64], 16, 32))
+        with self.assertRaises(ValueError):
+            idle.text_ranges(image, symbols.replace("1040", "1080"))
+        with self.assertRaises(ValueError):
+            idle.text_ranges(bytes(80), symbols)
+
+    def test_register_accesses(self):
+        # Different operand registers, an unrelated register and an unaligned match.
+        text = struct.pack("<5I", 0xd53df500, 0xd51df51f, 0xd53df605, 0xd51df60a, 0xd51df520)
+        text += b"\0" + text[:4]
+        self.assertEqual(list(idle.accesses(text)), [
+            ("CYC_OVRD", "read", [0]), ("CYC_OVRD", "write", [4]),
+            ("ACC_OVRD", "read", [8]), ("ACC_OVRD", "write", [12]),
+        ])
 
 
 class SleepTest(unittest.TestCase):

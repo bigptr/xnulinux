@@ -51,6 +51,19 @@ Collect a short cycle first to check for buffer loss. The private buffer is 2 Mi
   sleep. The reported average includes the awake time printed alongside it. No polling runs
   while userspace is frozen.
 
+### Check the installed CPU idle code
+
+On Fedora Asahi with Python 3.14 and binutils, run the following as a normal user.
+
+    python3 tools/asahi/sleep/idle.py
+
+This reads the matching zstd EFI zboot image and System.map in `/boot`. It counts
+direct ARM64 read and write instructions for the two registers named in
+[m1n1's CPU register definitions](https://github.com/AsahiLinux/m1n1/blob/1c6e5d8914628250709350418546f6bdc426f8cd/src/cpu_regs.h)
+and disassembles `apple_cpu_deep_wfi`. Counts cover aligned words in the built-in
+kernel text. They exclude modules, runtime patching, firmware and coprocessors.
+An instruction match does not establish execution during suspend.
+
 ### Interpreting the battery estimate
 
 On this M1 Pro, the remaining-capacity estimate (`energy_now`) repeatedly rose after unplugged
@@ -117,16 +130,21 @@ file for each VM. The timestamps are seconds on the guest Linux clock.
 
     umask 077
     tools/dgx-spark/guest/vm.sh 'sudo dmesg -w' |
-      grep --line-buffered -aE 'PMRD:|IOCPUSleepKernel|XnuCPU:|HOSTED-|ProductVersion:|panic\(cpu|XNU panic|panic caller|frame 0x|fki: [^:]+ @' |
+      grep --line-buffered -aE 'PMRD:|IOCPUSleepKernel|XnuCPU:|HOSTED-|ProductVersion:|panic\(cpu|XNU panic|XNU assert|the hosted system halted|panic caller|frame 0x|fki: [^:]+ @' |
       tee hosted-sleep.log
 
 From the original host terminal, use the guest's boot script with `io=0x20000`
 (`kIOLogPMRootDomain`). Wait for the hosted console to answer `sw_vers` before requesting sleep.
 
-    "$vm" 'cd xnulinux && sudo env DISK=/dev/disk/by-id/virtio-macimg CPUS=2 RAM_MB=3072 GPU=off \
+    "$vm" 'cd xnulinux && sudo env DISK=/dev/disk/by-id/virtio-macimg CPUS=2 XNU_ARGS=ecpus=1 RAM_MB=3072 GPU=off \
       BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10 linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1 io=0x20000" \
       bash scripts/xnulinux-boot.sh'
     echo 'sw_vers; echo HOSTED-READY' | "$vm" 'sudo tee -a /dev/xnu-chan0 >/dev/null'
+
+The `ecpus` bitmask advertises CPU 0 as an efficiency core and CPU 1 as a performance
+core to the hosted scheduler. The QEMU threads still run on the same physical cores.
+When both virtual CPUs were P cores, the AMP scheduler tried to select a missing
+E group during the last processor shutdown (`sched_amp_choose_processor`).
 
 After the separate `HOSTED-READY` reply, send the request. An early request can
 coincide with a startup wake event from the hosted desktop.
@@ -156,15 +174,27 @@ The force option calls `ml_cpu_init_completed()` after all hosted processors hav
 booted. Check for `scheduler ready cpus=2` with the two-CPU command above. With
 root-domain logging enabled, the option also requests the callback on a downward
 root state change even when override detection returned false. It leaves policy,
-parent and driver checks in place. Look for `platform entry` and the last CPU marker.
-A marker immediately before a call establishes that the caller reached that point.
+parent and driver checks in place.
+
+After the hosted driver's empty `quiesceCPU()` returns, the experiment runs platform
+quiesce actions on the boot CPU, broadcasts CPU_DOWN and enters `ml_arm_sleep()`.
+At the generic ARM64 assembly entry, it passes the original `deep_sleep` argument
+to a logger before the WFI loop. Secondary threads yield to Linux. The boot CPU
+ends the hosted run through the existing halt call. This deliberately ends XNU
+without a resume path. Ubuntu should stay responsive.
+
+Look for a `handoff` line for each CPU. Both of our forced runs with the E/P
+pair recorded CPU 1, then CPU 0, with `token=0x50535553 deep=1`. The token is
+XNU's `ARM_CPU_ON_SLEEP_PATH` in memory. Neither value is a PMGR command.
+The diagnostic supplies the missing platform callback, so this tests an explicit
+path in the hosted build. It cannot identify which path a native Mac took.
 
 ### Inspecting the virtual CPU at a hang
 
 Before the forced run, save the disassembly on the host. The addresses can change
 with every build. Use the exact kernel installed in the guest.
 
-    "$vm" 'llvm-objdump-21 -d --disassemble-symbols=__ZN16IOPlatformExpert11sleepKernelEv,__Z16IOCPUSleepKernelv,_processor_sleep,_cpu_sleep,_CleanPoC_Dcache,_PE_cpu_machine_quiesce /lib/firmware/xnu/kernel.macho' > hosted-sleep.asm
+    "$vm" 'llvm-objdump-21 -d --disassemble-symbols=__ZN16IOPlatformExpert11sleepKernelEv,__Z16IOCPUSleepKernelv,_processor_sleep,_cpu_sleep,_CleanPoC_Dcache,_PE_cpu_machine_quiesce,_ml_arm_sleep,_arm64_prepare_for_sleep,_linux64_sleep_handoff /lib/firmware/xnu/kernel.macho' > hosted-sleep.asm
 
 If SSH stops responding, use QEMU's monitor on the host. The guest serial console
 in `~/xnuvm/console.log` may also have the panic reason.
@@ -177,12 +207,23 @@ to disassemble around the selected CPU's program counter. Compare repeated sampl
 and the link register (`X30`) with the saved build. This samples a running guest.
 It does not record every executed instruction.
 
-In our two-CPU test the last marker was `processor_sleep cpu=1` during `0x18`.
+Before the cache fix the last marker was `processor_sleep cpu=1` during `0x18`.
 XNU reported a timeout waiting for `ARM_CPU_ON_SLEEP_PATH`. The link register
 pointed just past the call to `CleanPoC_Dcache` in `cpu_sleep`. In the cache
 loop `X11` was `0x100000000`, so `adds w2, w2, w11` added zero without carry.
-The following `b.lo` kept branching back. The virtual CPU never reached the
-quiesce marker. This is a failure of the hosted experiment.
+The following `b.lo` kept branching back. The patch now ends a one-way cache
+pass at the existing `dsb sy` barrier after cleaning all its sets.
+
+### Comparing the CPU paths
+
+The generic guest assembly has a barrier and WFI loop. The
+[T6000 board configuration](https://github.com/apple-oss-distributions/xnu/blob/main/pexpert/pexpert/arm64/board_config.h)
+selects H13 and AppleARMSMP. In [Apple's sleep assembly](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm64/machine_routines_asm.s),
+the H13 deep branch updates ACC_OVRD, selects CPU power-down and disables
+WFI retention before waiting. The installed Fedora Asahi 7.2.12 kernel's
+`apple_cpu_deep_wfi` sets the WFI mode in CYC_OVRD, leaving the retention
+bit unchanged. There were no direct ACC_OVRD matches in that kernel's text.
+This comparison cannot establish the live values or the cause of battery drain.
 
 The 10 GiB QEMU virt guest maps `0x40000000` through `0x2bfffffff` as RAM. For
 example, the M1 Pro fabric address `0x28e20c000` falls in that RAM. Accesses to it
