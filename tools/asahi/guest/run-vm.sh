@@ -10,6 +10,21 @@ set -euo pipefail
 V=~/xnuvm; MEM=${MEM:-10240}; CPUS=${CPUS:-6}
 : "${CPUSET:?the host CPUs the guest runs on, cores of one kind (on an M1 Pro: CPUSET=2-7)}"
 F=/usr/share/edk2/aarch64
+# A sleep experiment can stop the hosted kernel mid-write. Put all drives,
+# including the EFI variables, under temporary overlays for that boot.
+EXTRA=()
+DISK_IO=cache=none,aio=native,
+NET=user
+case "$#:${1:-}" in
+  0:) ;;
+  1:--snapshot)
+    export TMPDIR="$V"  # a kernel build can fill a tmpfs
+    EXTRA=(-snapshot -d guest_errors,unimp -D "$V/qemu-snapshot.log")
+    DISK_IO=
+    NET=user,restrict=on
+    ;;
+  *) echo "usage: $0 [--snapshot]" >&2; exit 1 ;;
+esac
 # the hosted system's disk, once there is one (scripts/mk-macvm-disk.sh's mac.img): the guest's
 # /dev/disk/by-id/virtio-macimg, which is xnulinux-boot.sh's DISK. Through the host's page cache, not cache=none as
 # the guest's own disk: the Mac's NVMe has 4096-byte sectors, direct I/O then needs an image of whole 4096-byte blocks,
@@ -25,11 +40,11 @@ KERN=()
 if [ -e $V/qemu.pid ] && kill -0 "$(cat $V/qemu.pid)" 2>/dev/null; then
   echo "the guest is running (QEMU pid $(cat $V/qemu.pid)): stop it first" >&2; exit 1
 fi
-taskset -c "$CPUSET" qemu-system-aarch64 -machine virt,gic-version=host -accel kvm -cpu host -smp "$CPUS" -m "$MEM" \
+taskset -c "$CPUSET" qemu-system-aarch64 -machine virt,gic-version=host "${EXTRA[@]}" -accel kvm -cpu host -smp "$CPUS" -m "$MEM" \
   -drive if=pflash,format=raw,readonly=on,file=$F/QEMU_EFI-pflash.raw -drive if=pflash,format=raw,file=$V/vars.fd \
-  -drive if=none,id=d0,file=$V/disk.img,format=raw,cache=none,aio=native,discard=unmap -device virtio-blk-pci,drive=d0 \
+  -drive if=none,id=d0,file=$V/disk.img,format=raw,${DISK_IO}discard=unmap -device virtio-blk-pci,drive=d0 \
   -drive if=none,id=cd,file=$V/seed.iso,format=raw,readonly=on -device virtio-blk-pci,drive=cd "${MAC[@]}" "${KERN[@]}" \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 \
+  -netdev "$NET,id=n0,hostfwd=tcp:127.0.0.1:2222-:22" -device virtio-net-pci,netdev=n0 \
   -device virtio-rng-pci -device virtio-balloon-pci,free-page-reporting=on \
   -display none -serial file:$V/console.log -monitor unix:$V/mon.sock,server,nowait \
   -daemonize -pidfile $V/qemu.pid

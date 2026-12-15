@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # Observing sleep on an M1 Pro (T6000)
 
-These two experimental recorders observe requests. Neither initiates suspend or replays commands.
-They run on different boots. Hosted XNU in xnulinux does not own the Mac's power controller.
+The Linux and m1n1 recorders observe requests on separate boots. Neither initiates suspend
+or replays commands. The QEMU experiment below requests sleep inside hosted macOS.
 Keep captures private. They can include device identifiers, SMC replies and guest console output.
 
 ## Fedora Asahi
@@ -89,6 +89,115 @@ firmware stopped sending reports.
    directory, the same peripherals, lid position and sleep duration, on battery.
 4. Compare notifications per second and average watts separately. Fewer interrupts alone
    do not prove a battery saving. Boot normally to restore the driver and repeat the baseline.
+
+## Hosted macOS under QEMU on one Mac
+
+Use the [prepared Asahi guest](../README.md) with its own macOS disk. Stop any other
+user of those disks first. Start a disposable guest from the host checkout.
+
+    umask 077
+    CPUSET=2-7 tools/asahi/guest/run-vm.sh --snapshot
+
+The snapshot puts writable drives under temporary overlays in `~/xnuvm`. Allow space
+there for the build. Networking is restricted to local forwarding. Disk changes go away
+when QEMU exits. The host console and `~/xnuvm/qemu-snapshot.log` persist. The latter logs
+QEMU guest errors and unimplemented operations. It cannot show every KVM instruction.
+
+Once SSH is up, copy the experimental patch into the guest's active patch directory.
+It lives in a subdirectory on the host to keep it out of regular builds. Use a prepared
+guest with the matching checkout. The commands here use the macOS 15 disk with the k27
+collection and rebuild for the guest's page size.
+
+    vm=tools/dgx-spark/guest/vm.sh
+    "$vm" -put xnu-patches/sleep/0026-linux64-sleep-trace.patch xnulinux/xnu-patches/
+    "$vm" 'cd xnulinux && AMFI_PLATFORM=15 JOBS=6 bash scripts/vm-xnu-rebuild.sh'
+
+Follow the kernel log from a separate host terminal before starting XNU. Choose a fresh
+file for each VM. The timestamps are seconds on the guest Linux clock.
+
+    umask 077
+    tools/dgx-spark/guest/vm.sh 'sudo dmesg -w' |
+      grep --line-buffered -aE 'PMRD:|IOCPUSleepKernel|XnuCPU:|HOSTED-|ProductVersion:|panic\(cpu|XNU panic|panic caller|frame 0x|fki: [^:]+ @' |
+      tee hosted-sleep.log
+
+From the original host terminal, use the guest's boot script with `io=0x20000`
+(`kIOLogPMRootDomain`). Wait for the hosted console to answer `sw_vers` before requesting sleep.
+
+    "$vm" 'cd xnulinux && sudo env DISK=/dev/disk/by-id/virtio-macimg CPUS=2 RAM_MB=3072 GPU=off \
+      BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10 linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1 io=0x20000" \
+      bash scripts/xnulinux-boot.sh'
+    echo 'sw_vers; echo HOSTED-READY' | "$vm" 'sudo tee -a /dev/xnu-chan0 >/dev/null'
+
+After the separate `HOSTED-READY` reply, send the request. An early request can
+coincide with a startup wake event from the hosted desktop.
+
+    echo '/usr/bin/pmset sleepnow; echo HOSTED-SLEEP-RESULT=$?' | "$vm" 'sudo tee -a /dev/xnu-chan0 >/dev/null'
+
+In `PMRD: linux64 sleep` messages, reason 103 means a software request. Follow the
+phases from `IOPMPrivate.h` in the guest build. A zero exit status from `pmset` only
+confirms submission. An activity event can still cancel sleep, and a CPU assertion
+(`prevented=5`) can delay it. Look for a new request after the assertion clears.
+
+| Phase | Meaning |
+| --- | --- |
+| `0x31`, `0x32` | DarkWake entry and exit |
+| `0x10`–`0x16` | Sleep begins, applications and drivers receive notifications, capability clients finish |
+| `0x17`, `0x18`, `0x19` | Platform actions, CPU shutdown, platform driver |
+| `0x1f` | XNU's system sleep trace point |
+
+On the tested 4 KiB build, `override=0 parents=1` at the end of the state change
+meant IOService skipped the root domain's `powerChangeDone` callback. For a second
+run **only in the disposable guest**, stop hosted XNU with the command below, add
+`linux64_sleep_force=1` alongside `io=0x20000` in its boot arguments and repeat the
+request. The hosted kernel can panic or stop responding. Keep this option out of
+regular boots and any system with live disks.
+
+The force option calls `ml_cpu_init_completed()` after all hosted processors have
+booted. Check for `scheduler ready cpus=2` with the two-CPU command above. With
+root-domain logging enabled, the option also requests the callback on a downward
+root state change even when override detection returned false. It leaves policy,
+parent and driver checks in place. Look for `platform entry` and the last CPU marker.
+A marker immediately before a call establishes that the caller reached that point.
+
+### Inspecting the virtual CPU at a hang
+
+Before the forced run, save the disassembly on the host. The addresses can change
+with every build. Use the exact kernel installed in the guest.
+
+    "$vm" 'llvm-objdump-21 -d --disassemble-symbols=__ZN16IOPlatformExpert11sleepKernelEv,__Z16IOCPUSleepKernelv,_processor_sleep,_cpu_sleep,_CleanPoC_Dcache,_PE_cpu_machine_quiesce /lib/firmware/xnu/kernel.macho' > hosted-sleep.asm
+
+If SSH stops responding, use QEMU's monitor on the host. The guest serial console
+in `~/xnuvm/console.log` may also have the panic reason.
+
+    socat - UNIX-CONNECT:"$HOME/xnuvm/mon.sock"
+
+Use `info cpus`, then `cpu 1` and `info registers` for the second virtual CPU.
+Check the others too. QEMU's CPU index need not match XNU's. Use `x /16i $pc-16`
+to disassemble around the selected CPU's program counter. Compare repeated samples
+and the link register (`X30`) with the saved build. This samples a running guest.
+It does not record every executed instruction.
+
+In our two-CPU test the last marker was `processor_sleep cpu=1` during `0x18`.
+XNU reported a timeout waiting for `ARM_CPU_ON_SLEEP_PATH`. The link register
+pointed just past the call to `CleanPoC_Dcache` in `cpu_sleep`. In the cache
+loop `X11` was `0x100000000`, so `adds w2, w2, w11` added zero without carry.
+The following `b.lo` kept branching back. The virtual CPU never reached the
+quiesce marker. This is a failure of the hosted experiment.
+
+The 10 GiB QEMU virt guest maps `0x40000000` through `0x2bfffffff` as RAM. For
+example, the M1 Pro fabric address `0x28e20c000` falls in that RAM. Accesses to it
+cannot be identified as unknown device requests by QEMU. Hosted XNU uses the
+[virtual CPU driver](../../../kexts/XnuCPU/XnuCPU.cpp), whose `haltCPU` sets a software
+state and whose `quiesceCPU` is empty. Do not forward guest addresses to physical
+controllers owned by Asahi. No guest trace point establishes physical power draw.
+
+When SSH works, stop XNU and shut down the disposable VM.
+
+    "$vm" 'cd xnulinux && sudo bash scripts/xnulinux-boot.sh stop'
+    "$vm" 'sudo poweroff'
+
+If the VM is unresponsive, verify the monitor belongs to the disposable `--snapshot`
+run with `info block` before using `quit`. This ends QEMU and discards the overlays.
 
 ## Native macOS with one computer
 

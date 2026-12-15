@@ -1,0 +1,146 @@
+From: xnulinux
+Subject: [PATCH] linux64: trace hosted sleep and optionally exercise the root callback
+
+With io=0x20000 (kIOLogPMRootDomain), trace sleep requests, policy
+vetoes, phases and the platform handoff through the hosting Linux log.
+
+On a hosted arm64 build, IOServicePM reported fPCDFunctionOverride
+clear for the root domain as it finished ON_STATE -> SLEEP_STATE.
+For disposable VM experiments only, linux64_sleep_force=1 notifies
+the scheduler after all processors boot. With the debug bit set it
+also exercises the root callback on a downward state change. Keep
+the parent and driver call checks. The virtual CPU driver cannot
+put a Mac to sleep and the hosted kernel may stop at this point.
+---
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3026,6 +3026,7 @@
+ {
+ 	/* Called from both gated and non-gated context */
+ 
++	DMSG("linux64 sleep request reason=%u\n", sleepReason);
+ 	if (!checkSystemSleepEnabled() || !pmPowerStateQueue) {
+ 		return kIOReturnNotPermitted;
+ 	}
+@@ -3059,6 +3060,7 @@
+ 
+ 	ASSERT_GATED();
+ 	newState = getPowerState();
++	DMSG("linux64 sleep callback previous=%lu next=%lu\n", previousPowerState, newState);
+ 	DLOG("PowerChangeDone: %s->%s\n",
+ 	    getPowerStateString((uint32_t) previousPowerState), getPowerStateString((uint32_t) getPowerState()));
+ 
+@@ -3214,7 +3216,9 @@
+ 		}
+ #endif
+ 
++		DMSG("linux64 sleep platform entry\n");
+ 		getPlatform()->sleepKernel();
++		DMSG("linux64 sleep platform return\n");
+ 
+ 		// The CPU(s) are off at this point,
+ 		// Code will resume execution here upon wake.
+@@ -7904,6 +7908,7 @@
+ 	}while (false);
+ 
+ 	if (err) {
++		DMSG("linux64 sleep prevented=%u\n", err);
+ 		DLOG("System sleep prevented by %s\n", getSystemSleepPreventerString(err));
+ 		return false;
+ 	}
+@@ -9971,6 +9976,7 @@
+ 		acceptSystemWakeEvents(kAcceptSystemWakeEvents_Disable);
+ 	}
+ 
++	DMSG("linux64 sleep phase=0x%x\n", point);
+ 	kdebugTrace(kPMLogSleepWakeTracePoint, 0, point, 0);
+ 	pmTracer->tracePoint(point);
+ }
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -4715,8 +4715,21 @@
+ 				gIOPMTickleGeneration++;
+ 			}
+ 
++			// The hosted root domain can report no override even though
++			// its powerChangeDone() implements the platform sleep call.
++			// Only exercise that callback in an explicit sleep experiment.
++			bool callPowerChangeDone = fPCDFunctionOverride;
++			if ((gIOKitDebug & kIOLogPMRootDomain) && IS_ROOT_DOMAIN &&
++			    (fHeadNoteChangeFlags & kIOPMRootChangeDown) && prevPowerState != fCurrentPowerState) {
++				int force = 0;
++				PE_parse_boot_argn("linux64_sleep_force", &force, sizeof(force));
++				kprintf("PMRD: linux64 sleep override=%d parents=%d force=%d\n",
++				    (int)fPCDFunctionOverride, (int)fParentsKnowState, force);
++				callPowerChangeDone |= (force == 1);
++			}
++
+ 			// inform subclass policy-maker
+-			if (fPCDFunctionOverride && fParentsKnowState &&
++			if (callPowerChangeDone && fParentsKnowState &&
+ 			    assertPMDriverCall(&callEntry, kIOPMDriverCallMethodChangeDone, NULL, kIOPMDriverCallNoInactiveCheck)) {
+ 				powerChangeDone(prevPowerState);
+ 				deassertPMDriverCall(&callEntry);
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -36,6 +36,8 @@
+ 
+ #include <machine/machine_routines.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOKitDebug.h>
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/pwr_mgt/RootDomain.h>
+ #include <IOKit/pwr_mgt/IOPMPrivate.h>
+@@ -196,6 +198,9 @@
+ 		assert(ml_is_quiescing());
+ 	}
+ #endif /* defined(__arm64__) */
++	if (gIOKitDebug & kIOLogPMRootDomain) {
++		kprintf("PMRD: linux64 sleep quiesce cpu=%u\n", (unsigned int)targetCPU->getCPUNumber());
++	}
+ 	targetCPU->quiesceCPU();
+ }
+ 
+@@ -304,6 +309,9 @@
+ 			currentShutdownTarget = target;
+ #endif
+ 			target->haltCPU();
++			if (gIOKitDebug & kIOLogPMRootDomain) {
++				kprintf("PMRD: linux64 sleep processor_sleep cpu=%u\n", (unsigned int)target->getCPUNumber());
++			}
+ 			processor_sleep(target->getMachProcessor());
+ 		}
+ 	}
+@@ -328,6 +336,9 @@
+ 	 * On ARM, we sleep the boot procesor, transitioning to the idle thread
+ 	 * and its interrupt stack drives the rest of sleep.
+ 	 */
++	if (gIOKitDebug & kIOLogPMRootDomain) {
++		kprintf("PMRD: linux64 sleep processor_sleep boot=%u\n", (unsigned int)bootCPU->getCPUNumber());
++	}
+ 	processor_sleep(bootCPU->getMachProcessor());
+ #endif /* __arm64__ */
+ 	ml_set_is_quiescing(false);
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1845,6 +1845,19 @@
+ 	 * subsequent registerInterrupt operations and unblock the other cores.
+ 	 */
+ 	processor_boot(processor);
++
++	/* The hosted CPU driver registers processors individually. For the
++	 * sleep experiment, notify the scheduler after the last boot call
++	 * returns, as AppleARMSMP does after booting the full set. */
++	int force = 0;
++	if (PE_parse_boot_argn("linux64_sleep_force", &force, sizeof(force)) && force == 1) {
++		static unsigned int booted;
++		unsigned int count = os_atomic_inc(&booted, acq_rel);
++		if (count == ml_get_cpu_count()) {
++			ml_cpu_init_completed();
++			kprintf("PMRD: linux64 sleep scheduler ready cpus=%u\n", count);
++		}
++	}
+ #endif /* !USE_APPLEARMSMP */
+ 
+ 	return KERN_SUCCESS;
