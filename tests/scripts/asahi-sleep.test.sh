@@ -84,7 +84,14 @@ class SleepTest(unittest.TestCase):
         self.assertEqual(list((self.root / "instances").iterdir()), [])
         writes = [c.args[1] for c in control.call_args_list if c.args[0].name == "tracing_on"]
         self.assertEqual(writes, ["0"])
-        probes = [c.args[1] for c in append.call_args_list]
+        triggers = [(c.args[0].parent.name, c.args[1]) for c in append.call_args_list
+                    if c.args[0].name == "trigger"]
+        expected = [("misc_suspend", "enable_event:irq:irq_handler_entry"),
+                    ("misc_suspend", "enable_event:timer:hrtimer_expire_entry"),
+                    ("misc_resume", "disable_event:irq:irq_handler_entry"),
+                    ("misc_resume", "disable_event:timer:hrtimer_expire_entry")]
+        self.assertEqual(triggers, expected + [(m, "!" + cmd) for m, cmd in reversed(expected)])
+        probes = [c.args[1] for c in append.call_args_list if c.args[0].name == "kprobe_events"]
         self.assertEqual(len(probes), 2 * len(linux.PROBES))
         self.assertEqual(probes[len(linux.PROBES):],
                          ["-" + s.split()[0][1:] for s in reversed(probes[:len(linux.PROBES)])])

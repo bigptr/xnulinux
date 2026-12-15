@@ -73,6 +73,15 @@ def capture(output):
             control(enable, "1")
             cleanup.callback(control, enable, "0")
 
+        # Keep normal desktop interrupts out of the per-CPU buffers. Only the
+        # kernel can switch tracing on and off while user processes are frozen.
+        for marker, action in (("misc_suspend", "enable_event"), ("misc_resume", "disable_event")):
+            trigger = instance / "events" / group / marker / "trigger"
+            for target in ("irq:irq_handler_entry", "timer:hrtimer_expire_entry"):
+                command = f"{action}:{target}"
+                append(trigger, command)
+                cleanup.callback(append, trigger, "!" + command)
+
         if output is None:
             return
         output.mkdir(mode=0o700)

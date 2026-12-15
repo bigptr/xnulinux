@@ -27,6 +27,10 @@ Collect a short cycle first to check for buffer loss. The private buffer is 2 Mi
 
 * `linux.trace` records suspend phases, wakeup source changes, PMGR domain requests, entry
   into the fabric/DCS suspend and resume callbacks, SMC command arguments and early replies.
+  Between the PMGR suspend and resume callbacks, tracefs triggers also record IRQ handlers
+  and high-resolution timer expirations. Look immediately after each `timekeeping_freeze`
+  end for a recurring interrupt or timer. These brief exits from idle are distinct from
+  the wakeup source that ends system suspend.
   The callbacks are markers. For the actual fabric and DCS requests check
   `journalctl -k -b -g 'set [01] ps to pstate'` for this cycle (0 is fabric, 1 is DCS).
 * `stats.json` records per-CPU buffer statistics. A reported overrun, missing PMGR boundary
@@ -34,6 +38,7 @@ Collect a short cycle first to check for buffer loss. The private buffer is 2 Mi
 * `power.json` records energy in µWh and boot time in ns including suspend. For a long
   unplugged run, approximate average watts as
   `(before.energy_uwh - after.energy_uwh) * 3600000 / (after.boot_ns - before.boot_ns)`.
+  Discard the estimate if energy rises while unplugged or the readings have not settled.
   This includes time spent awake at either end. AC samples only cover those two instants.
 
 ## Native macOS with one computer
