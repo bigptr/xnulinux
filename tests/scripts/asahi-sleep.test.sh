@@ -8,6 +8,7 @@ import os
 import runpy
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -75,12 +76,80 @@ class SleepTest(unittest.TestCase):
         opened.assert_called_once_with(self.root / "kprobe_events", os.O_WRONLY | os.O_APPEND)
         self.assertEqual(os.read(read_fd, 128), b"-:group/event\n")
 
+    def test_discover_services(self):
+        for name in ("las.0.auto", "als.1.auto"):
+            device = self.root / name
+            device.mkdir()
+            (device / "modalias").write_text("of:N" + name.split(".")[0])
+        (self.root / "las.0.auto/driver").symlink_to(self.root)
+        (self.root / "trace").write_text(
+            'aop_service: (of_device_modalias+0x0/0x10) device="las.0.auto" ep=36 channel=11\n'
+            'aop_service: (of_device_modalias+0x0/0x10) device="als.1.auto" ep=35 channel=4\n')
+        with patch.object(linux, "AOP", self.root), patch.object(linux, "control") as control, \
+             patch.object(linux, "append") as append:
+            self.assertEqual(linux.discover_services(self.root, "test"),
+                             {"las.0.auto": {"ep": 36, "channel": 11, "bound": True},
+                              "als.1.auto": {"ep": 35, "channel": 4, "bound": False}})
+        self.assertEqual(append.call_args.args[1], "-:test/aop_service")
+        control.assert_any_call(self.root / "events/test/aop_service/filter", f"common_pid == {os.getpid()}")
+        control.assert_any_call(self.root / "events/test/aop_service/enable", "0")
+
+    def test_invalid_services(self):
+        with self.assertRaisesRegex(ValueError, "discovery failed"):
+            linux.service_map("", ["als.1.auto"])
+        with self.assertRaisesRegex(ValueError, "Unexpected AOP"):
+            linux.service_map('aop_service: (probe) device="als.1.auto" ep=0 channel=0', ["als.1.auto"])
+
+    def test_suspend_only(self):
+        start, end = "machine_suspend[1] begin\n", "machine_suspend[1] end\n"
+        irq = "irq_handler_entry: irq=72 name=293408000.mbox-recv\n"
+        msg = "88.2: aop_rx: (apple_rtkit_rx+0x0/0xf0) irq=72 ep=35 opcode=0x85\n"
+        services = {"als.1.auto": {"ep": 35, "channel": 5}}
+        with redirect_stdout(io.StringIO()) as out:
+            linux.report_aop(msg + start + irq + msg + msg.replace("88.2", "88.581").replace("0x85", "133") + end + irq, services, 72)
+        self.assertIn("IRQs 1, messages 2", out.getvalue())
+        self.assertIn("endpoint 0x23, opcode 0x85: 2 (als.1.auto)", out.getvalue())
+        self.assertIn("median interval 381.0 ms", out.getvalue())
+        with self.assertRaisesRegex(ValueError, "without RTKit"), redirect_stdout(io.StringIO()):
+            linux.report_aop(start + irq + end, services, 72)
+
+    def test_shared_or_unmapped_endpoint(self):
+        services = {"als.1.auto": {"ep": 35, "channel": 5}, "las.0.auto": {"ep": 35, "channel": 6}}
+        trace = """machine_suspend[1] begin
+          88.2: aop_rx: (apple_rtkit_rx+0x0/0xf0) irq=72 ep=35 opcode=133
+          88.3: aop_rx: (apple_rtkit_rx+0x0/0xf0) irq=72 ep=42 opcode=133
+          machine_suspend[1] end"""
+        with redirect_stdout(io.StringIO()) as out:
+            linux.report_aop(trace, services, 72)
+        self.assertIn("(als.1.auto, las.0.auto)", out.getvalue())
+        self.assertIn("endpoint 0x2a, opcode 0x85: 1 (unmapped)", out.getvalue())
+
+    def test_power_window(self):
+        def sample(boot, mono, counter):
+            return dict(boot_ns=boot * 10**9, mono_ns=mono * 10**9,
+                        charge_counter_raw=counter, voltage_uv=12000000, ac=0)
+        samples = [sample(0, 0, -500), sample(1, 1, -1500),
+                   sample(101, 2, -11500), sample(102, 3, -12500)]
+        with patch.object(linux, "snapshot", side_effect=samples), \
+             patch.object(linux.select, "select", side_effect=[([], [], []), ([], [], []), ([1], [], [])]), \
+             patch.object(linux.sys, "stdin", io.StringIO("\n")), redirect_stdout(io.StringIO()) as out:
+            linux.power_window(linux.wait_for_cycle())
+        self.assertIn("100.00 s including 1.00 s awake", out.getvalue())
+        self.assertIn("1.20 W", out.getvalue())
+        for updated in (dict(ac=1), dict(charge_counter_raw=-10)):
+            with redirect_stdout(io.StringIO()) as out:
+                linux.power_window([samples[1], dict(samples[2], **updated)])
+            self.assertIn("No discharge estimate", out.getvalue())
+
     def test_check(self):
         (self.root / "instances").mkdir()
         with patch.object(linux, "TRACE", self.root), patch.object(linux, "control") as control, \
              patch.object(linux, "append") as append, \
+             patch.object(linux, "aop_irq", return_value=72), \
+             patch.object(linux, "discover_services", return_value={}), \
              patch.object(linux, "snapshot", side_effect=AssertionError("unexpected capture")):
             linux.capture(None)
+        self.assertIn("irq == 72", [c.args[1] for c in control.call_args_list if c.args[0].name == "filter"])
         self.assertEqual(list((self.root / "instances").iterdir()), [])
         writes = [c.args[1] for c in control.call_args_list if c.args[0].name == "tracing_on"]
         self.assertEqual(writes, ["0"])
@@ -106,6 +175,7 @@ class SleepTest(unittest.TestCase):
 
         # Model tracefs virtual files, which disappear when the instance is removed.
         with patch.object(linux, "TRACE", self.root), patch.object(linux, "append", register), \
+             patch.object(linux, "aop_irq", return_value=72), patch.object(linux, "discover_services"), \
              patch.object(linux, "control"), self.assertRaisesRegex(OSError, "refused"):
             linux.capture(self.root)
         self.assertEqual(list((self.root / "instances").iterdir()), [])

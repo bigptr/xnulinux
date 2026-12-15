@@ -12,8 +12,9 @@ From the checkout in an interactive terminal, with the Mac unplugged and work sa
     sudo python3 tools/asahi/sleep/linux.py --check
     sudo python3 tools/asahi/sleep/linux.py sleep-01
 
-The first command registers, enables and removes the events with recording off. It does not
-create an output directory. If a tracefs write fails, the error identifies the control and
+The first command briefly traces its own reads of AOP service metadata and checks probe
+registration, filters, triggers and cleanup. It does not suspend or create an output directory.
+If a tracefs write fails, the error identifies the control and
 value. The second command takes a new directory name for the capture.
 
 Wait for “Armed”, suspend normally, wake the Mac and press Enter. Stay unplugged throughout.
@@ -21,7 +22,9 @@ The output directory must be new. Root is needed for tracefs. The script uses a 
 and temporarily registers global kprobe definitions with a process-specific group. It removes
 them on exit, including Ctrl-C. Keep the terminal open until it finishes.
 
-The probes target Fedora Asahi's arm64 7.2.12 kernel with BTF argument support and macsmc loaded.
+The probes target Fedora Asahi's arm64 7.2.12 kernel with BTF argument support, macsmc and
+the AOP driver loaded. The recorder checks the T6000 mailbox supplier and looks up its receive
+IRQ on each boot.
 Registration failures stop the capture. The script never clears the default tracer.
 Collect a short cycle first to check for buffer loss. The private buffer is 2 MiB per CPU.
 
@@ -33,13 +36,59 @@ Collect a short cycle first to check for buffer loss. The private buffer is 2 Mi
   the wakeup source that ends system suspend.
   The callbacks are markers. For the actual fabric and DCS requests check
   `journalctl -k -b -g 'set [01] ps to pstate'` for this cycle (0 is fabric, 1 is DCS).
+* `aop.json` maps the AOP receive IRQ and the firmware services announced to Linux. The
+  [Asahi AOP driver](https://github.com/AsahiLinux/linux/blob/201be96df5654336bdcbe1da2103f193d7a0b940/drivers/soc/apple/aop.rs)
+  puts a channel (u32) and endpoint (u8) in each child's platform data. A temporary probe
+  reads these during the recorder's own `modalias` reads. The `bound` field records whether a
+  Linux driver is attached. The `aop_rx` probe records only the IRQ, endpoint and upper 16 bits of
+  each RTKit message. Opcode `0x85` means receive-buffer notification. One notification can
+  cover several reports. When services share an endpoint, the summary lists all candidates.
+  Only messages between the `machine_suspend` markers enter the count and median intervals.
 * `stats.json` records per-CPU buffer statistics. A reported overrun, missing PMGR boundary
   or unsuccessful cycle makes the command fail, leaving the files for diagnosis.
-* `power.json` records energy in µWh and boot time in ns including suspend. For a long
-  unplugged run, approximate average watts as
-  `(before.energy_uwh - after.energy_uwh) * 3600000 / (after.boot_ns - before.boot_ns)`.
-  Discard the estimate if energy rises while unplugged or the readings have not settled.
-  This includes time spent awake at either end. AC samples only cover those two instants.
+* `power.json` includes the full-run snapshots and one sample per second while userspace runs.
+  The pair with the largest difference between elapsed boot time and monotonic time brackets
+  sleep. The reported average includes the awake time printed alongside it. No polling runs
+  while userspace is frozen.
+
+### Interpreting the battery estimate
+
+On this M1 Pro, the remaining-capacity estimate (`energy_now`) repeatedly rose after unplugged
+sleep. The [macsmc power driver](https://github.com/torvalds/linux/blob/master/drivers/power/supply/macsmc-power.c)
+uses a different SMC key, BAAC, for `charge_counter`. Over one minute awake, its raw decrease
+matched integrated discharge current in mA·s within 0.2%. The recorder therefore multiplies
+the raw decrease by the mean endpoint voltage in volts and divides by 1000 and elapsed seconds.
+This is a machine-specific estimate. The units have only been checked while awake.
+A counter reset, power connected during sleep or large changes in voltage can invalidate it.
+Compare matched intervals and check for repeatability before attributing watts to a device.
+
+### One-boot comparison without the ambient-light driver
+
+This is an optional experiment. It disables automatic brightness for that boot. It leaves
+the lid-angle driver, SMC, audio and AOP mailbox alone. The
+[light sensor driver](https://github.com/AsahiLinux/linux/blob/201be96df5654336bdcbe1da2103f193d7a0b940/drivers/iio/common/aop_sensors/aop_als.rs)
+configures reporting when it probes. Unbinding after startup would not establish whether
+firmware stopped sending reports.
+
+1. On a normal boot, capture a few minutes with the lid closed. Note the kernel release,
+   battery window, awake time, watts, AOP IRQ count and message counts by endpoint.
+2. When ready to restart, save work. At the [GRUB menu](https://www.gnu.org/software/grub/manual/grub/grub.pdf#page=72)
+   select the same Fedora kernel and press **e**. Append a space and
+   [`module_blacklist=aop_als`](https://docs.kernel.org/admin-guide/kernel-parameters.html)
+   to the kernel line starting with `linux` or `linuxefi`. Leave all other arguments intact.
+   **Ctrl-X** boots the temporary edit. **Esc** cancels it. No permanent configuration change
+   or installation is needed.
+3. Verify the argument, the kernel release and which drivers loaded.
+
+       uname -r
+       grep -ow 'module_blacklist=aop_als' /proc/cmdline
+       lsmod | grep -E '^(aop|aop_als|aop_las|macsmc_input) '
+
+   Expect `aop` and `aop_las` but no `aop_als`. The ALS service may still be announced.
+   Check that its `bound` field is false if present. Run the recorder again with a fresh
+   directory, the same peripherals, lid position and sleep duration, on battery.
+4. Compare notifications per second and average watts separately. Fewer interrupts alone
+   do not prove a battery saving. Boot normally to restore the driver and repeat the baseline.
 
 ## Native macOS with one computer
 
