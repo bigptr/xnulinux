@@ -1,0 +1,37 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+[ ! -e /etc/initrd-release ] || exit 0
+[ "$(uname -r)" = '7.3.0-2a26332f75b4-49337344392.1-aurora-edge' ] || exit 0
+grep -Eq '(^| )rd[.]deepsleep=1( |$)' /proc/cmdline || exit 0
+out=$1
+mkdir -p "$out/gdm.service.d" "$out/multi-user.target.wants" "$out/sleep.target.requires"
+cat > "$out/gdm.service.d/70-deepsleep.conf" <<'UNIT'
+[Service]
+EnvironmentFile=/usr/local/lib64/deepsleep/graphics.env
+UNIT
+cat > "$out/deepsleep-ready.service" <<'UNIT'
+[Unit]
+Description=Prepare M1 Pro deep sleep with limited Secure Enclave attach
+After=local-fs.target systemd-modules-load.service
+Before=systemd-logind.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=60s
+ExecStart=/usr/local/sbin/deepsleep-check prepare
+UNIT
+cat > "$out/deepsleep-verify.service" <<'UNIT'
+[Unit]
+Description=Verify M1 Pro resume path before sleep
+Requires=deepsleep-ready.service
+After=deepsleep-ready.service
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/deepsleep-check verify
+UNIT
+ln -s ../deepsleep-ready.service "$out/multi-user.target.wants/deepsleep-ready.service"
+ln -s ../deepsleep-verify.service "$out/sleep.target.requires/deepsleep-verify.service"

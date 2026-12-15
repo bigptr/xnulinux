@@ -1,0 +1,16 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Fedora activates speakersafetyd via udev when the speaker sense PCM appears.
+set -eu
+[ ! -e /etc/initrd-release ] || exit 0
+[ "$(uname -r)" = '7.3.0-2a26332f75b4-49337344392.1-aurora-edge' ] || exit 0
+grep -Eq '(^| )rd[.]deepsleep=1( |$)' /proc/cmdline || exit 0
+grep -zFxq 'apple,j314s' /proc/device-tree/compatible || exit 0
+
+# This kernel requires a privileged selection on every card bind, even
+# when the enum already reads zero. Leave all volume control to the daemon.
+mkdir -p "$1/speakersafetyd.service.d"
+cat > "$1/speakersafetyd.service.d/70-deepsleep.conf" <<'UNIT'
+[Service]
+ExecStartPre=+/usr/bin/amixer -q -c AppleJ314 cset "name=Speaker Protection Interface" "Speaker Volume Unlock"
+UNIT

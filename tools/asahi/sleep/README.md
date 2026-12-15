@@ -1,6 +1,10 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # Observing sleep on an M1 Pro (T6000)
 
+For native lid sleep, GPU rendering, speaker protection and recovery, see
+[Build and install Deepsleep on Fedora Asahi 44](deepsleep/README.md).
+That guide covers the J314s and its external display limitation after wake.
+
 The Linux and m1n1 recorders observe requests on separate boots. Neither initiates suspend
 or replays commands. The QEMU experiment below requests sleep inside hosted macOS.
 Keep captures private. They can include device identifiers, SMC replies and guest console output.
@@ -89,7 +93,11 @@ specific to this implementation. Presence alone cannot validate a mailbox
 or prove that suspend works. A zero `cpu-release-addr` for the boot CPU
 is expected in [m1n1's secondary CPU startup](https://github.com/AsahiLinux/m1n1/blob/v1.9.9/src/kboot.c#L595-L624).
 
-### Interpreting the battery estimate
+### Interpreting the Fedora Asahi 7.2.12 battery estimate
+
+The [Aurora 7.3.0 driver](https://github.com/aurora-silicon/linux/blob/2a26332f75b4cbea53255e4fb852742fe3d7018a/drivers/power/supply/macsmc-power.c#L743-L766)
+already converts the counter into µAh. Do not apply the Fedora recorder's
+raw mA·s calculation to that kernel.
 
 On this M1 Pro, the remaining-capacity estimate (`energy_now`) repeatedly rose after unplugged
 sleep. The [macsmc power driver](https://github.com/torvalds/linux/blob/master/drivers/power/supply/macsmc-power.c)

@@ -1,6 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
 # xnulinux on an Asahi Linux host (Apple Silicon)
 
-For host power management experiments, see [Observing sleep on an M1 Pro](sleep/README.md).
+For native lid sleep on the J314s, see [Build and install Deepsleep on Fedora Asahi 44](sleep/deepsleep/README.md).
+For host power measurements and tracing, see [Observing sleep on an M1 Pro](sleep/README.md).
 
 What was set on one machine: a MacBook Pro (14-inch, M1 Pro, 16 GB) with Fedora Asahi Remix 44, Linux
 `7.2.12-402.asahi.fc44.aarch64+16k`, QEMU 10.2.2 and edk2 20260812. The addresses, sizes and CPU numbers are that

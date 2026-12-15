@@ -1,6 +1,11 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # One-boot deep sleep trial on a J314s
 
+These notes describe the original temporary trial. The
+[persistent Deepsleep build and installation](../deepsleep/README.md)
+keeps Aura installed, supports graphical login and uses a different
+recovery procedure. Its initramfs has no loader restore hook.
+
 The trial pairs an eight-core M1 Pro with a separate kernel and a loader
 that can publish the resume mailbox. Fedora Asahi remains the saved GRUB
 entry. The first stage stays installed.
@@ -74,5 +79,9 @@ the test root. A separate installer test used a private GRUB environment
 and simulated failure immediately after replacing the loader.
 
 These tests did not execute the Mac's boot chain or power down the SoC.
+In a subsequent physical graphical trial with limited Secure Enclave attach,
+the module returned zero after 59,825 ms of suspended time on a 60-second
+alarm. A later lid-close test on the persistent entry resumed successfully
+with the internal display. External display firmware stayed down until reboot.
 The machine-specific installer, partition identifiers, boot images,
 backups and capture logs stay outside the repository.

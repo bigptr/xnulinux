@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+a75dcf300f1266e8ccb6bc97aec586280b3b880317b3080a4f1b3fe9c02aa362  config-7.3.0-2a26332f75b4-49337344392.1-aurora-edge
+6bc2c9318dc1bdb563dbd151dfe12d2494ab59b8eea4c7ab31916f29bf6d290a  dtbs-7.3.0-2a26332f75b4-49337344392.1-aurora-edge.tar.zst
+2e9b9dbd7fbda7f59cd7ecbd6421db01c1b68fa4b98ca4b19e868f731e1627a5  Image-7.3.0-2a26332f75b4-49337344392.1-aurora-edge.gz
+f0381fc593dd9a4c692dd937450430b2bf7e307618159212e5e3221adb8203bd  linux-aurora-edge-bin-headers-7.3.0_aurora_edge-1797266293-aarch64.pkg.tar.zst
+1c48f81ca3c29f62aa0d80e91616fcacb0358c7dac9384f889fa447c9a6ed3b9  modules-7.3.0-2a26332f75b4-49337344392.1-aurora-edge.tar.zst
+3d7cfafa8abe5f5e5d89107d259735b08d71dc884ed2d25c462f229bcc2a0c27  aura-1.0.0.b20-2.fc44.aarch64.rpm
+d75be8d903e0e1f98f5b7800340ab9fd6dc2b8da5334c33d8319a7ad29f7143f  uboot-aurora-2026.07-19.fc44.aarch64.rpm
+9a0a9d29545ec4212820d667f26bc5780daf7b591ffece7edc72adee73d9afb3  update-aura-20261124-11.fc44.aurora.noarch.rpm
+e6c0675b3a23ee858ba81aa2d94d963cd1bb718a717b58ca3bf205c9c7d4b1a7  aurora-vendor-firmware-20261207-1.fc44.noarch.rpm
+4052fa241df49cee7365046fa91834baaa19466e927832dd588b2005e3766040  mesa-aurora-dri-drivers-26.3.0-46.fc44.aurora.aarch64.rpm
+742c3c5e2cd2bd003fc3cc8f3e912d115fc7951f938d98edb20e180ce3a94748  mesa-aurora-vulkan-drivers-26.3.0-46.fc44.aurora.aarch64.rpm
+35448c215a3648c204a76eacbbeffe3295e13a58fffc1902d3d311c26a82bbfd  RPM-GPG-KEY-aurora

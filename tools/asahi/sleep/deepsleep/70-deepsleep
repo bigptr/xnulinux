@@ -1,0 +1,6 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+[ "$(uname -r)" = '7.3.0-2a26332f75b4-49337344392.1-aurora-edge' ] || exit 0
+grep -Eq '(^| )rd[.]deepsleep=1( |$)' /proc/cmdline || exit 0
+cat /usr/local/lib64/deepsleep/graphics.env

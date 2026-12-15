@@ -1,0 +1,84 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Prepare or check this exact M1 Pro boot. Never initiate suspend."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+KERNEL = "7.3.0-2a26332f75b4-49337344392.1-aurora-edge"
+SEP = Path("/sys/bus/platform/devices/396400000.sep")
+DIAG = SEP / "diag"
+MODE = Path("/sys/power/mem_sleep")
+
+
+def check(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def read(path):
+    return Path(path).read_text().strip()
+
+
+def platform():
+    check(os.uname().release == KERNEL, "Wrong kernel")
+    models = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    check(models[:2] == [b"apple,j314s", b"apple,t6000"], "Wrong Mac")
+    mailbox = Path("/proc/device-tree/chosen/aurora,s2r-mailbox").read_bytes()
+    check(len(mailbox) == 8 and any(mailbox), "Missing resume mailbox")
+    driver = Path("/sys/bus/platform/drivers/apple-sleep/28e080000.sleep-controller")
+    check(driver.is_symlink(), "Sleep controller unbound")
+    check("deep" in [m.strip("[]") for m in read(MODE).split()], "Deep sleep unavailable")
+    rtc = Path("/sys/class/rtc/rtc1")
+    check(read(rtc / "name").startswith("apple-pmu-rtc ")
+          and read(rtc / "device/power/wakeup") == "enabled", "PMU wake alarm unavailable")
+    check("[none]" in read("/sys/power/pm_test"), "PM test mode active")
+
+
+def prepare_sep():
+    if not Path("/sys/module/apple_sep").exists():
+        cmd = ["/usr/sbin/modprobe", "apple_sep", "keystore_only=1", "trusted_keys=0", "filevault_api=0"]
+        plan = subprocess.check_output([cmd[0], "-n", "-v", *cmd[1:]], text=True)
+        loads = [line.split() for line in plan.splitlines() if "apple-sep.ko" in line]
+        check(len(loads) == 1 and loads[0][0] == "insmod"
+              and sorted(loads[0][2:]) == sorted(["xart_guard=2", *cmd[2:]]),
+              "Unexpected Secure Enclave module settings")
+        subprocess.run(cmd, check=True)
+    deadline = time.monotonic() + 35
+    while not (DIAG / "keystore").exists() or read(DIAG / "keystore") == "unknown":
+        check(time.monotonic() < deadline, "Secure Enclave not ready")
+        time.sleep(0.2)
+
+
+def limited():
+    check((SEP / "driver").resolve().name == "apple_sep", "Missing Secure Enclave driver")
+    check(read("/sys/module/apple_sep/parameters/keystore_only") == "1", "Not a limited attach")
+    check({"xart_writes=0", "trusted_keys=0", "filevault_api=0"} <= set(read(DIAG / "policy").split()),
+          "Unexpected SEP policy")
+    expected = {"attach": "attached", "keystore": "open", "xart": "disabled",
+                "xarm_failures": "0", "xart_guard_refusals": "0", "unhandled_messages": "0"}
+    for key, value in expected.items():
+        check(read(DIAG / key) == value, "Unexpected Secure Enclave state: " + key)
+
+
+def main(mode):
+    check(mode in (["prepare"], ["verify"]), "Specify prepare or verify")
+    args = set(read("/proc/cmdline").split())
+    check({"rd.deepsleep=1", "apple_sep.xart_guard=2"} <= args, "Outside Deepsleep boot")
+    platform()
+    if mode == ["prepare"]:
+        prepare_sep()
+    limited()
+    if mode == ["prepare"] and "[deep]" not in read(MODE):
+        MODE.write_text("deep\n")
+    check("[deep]" in read(MODE), "Deep sleep not selected")
+    print("Deep sleep ready: mailbox, sleep driver, PMU alarm and limited Secure Enclave verified.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit("Deep sleep unavailable: " + str(error))

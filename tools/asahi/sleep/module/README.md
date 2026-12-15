@@ -25,10 +25,11 @@ alarmtimer using the wake-enabled T6000 PMU RTC. Verify that
 `cat /sys/power/mem_sleep` shows **[deep]** before a test. An s2idle-only
 boot cannot be converted by setting a module parameter.
 
-The [J314s trial notes](trial.md) cover the separate Fedora boot entry,
-the loader backup and recovery path, and what would confirm a physical
-resume. The trial has passed a simulated rollback test. Hardware wake
-and battery savings remain unverified.
+The [J314s trial notes](trial.md) cover the initial one-boot test. For the
+daily boot entry, matching headers, limited Secure Enclave attach and
+recovery steps, see [Build and install Deepsleep](../deepsleep/README.md).
+Physical wake succeeded with the timer and separately on lid open. Normal
+lid sleep requires no timed module. Long-term battery savings remain unverified.
 
 ## Build and inspect
 
@@ -64,9 +65,12 @@ and lock the session first. A direct kernel request bypasses desktop hooks,
 inhibitors and automatic screen locking. Use a setup with a recovery path.
 The alarm cannot recover a hung SoC or a broken bootloader handoff.
 
-On a supported test boot with `ready` status, request a 60-second alarm.
+The module's `ready` status does not check Secure Enclave policy or
+external displays. Disconnect monitors and docks first. On the documented
+Deepsleep boot with `ready` status, verify the limited attach before
+requesting a 60-second alarm.
 
-    echo 60 | sudo tee /sys/kernel/sleeplyboys/deep_seconds
+    sudo /usr/local/sbin/deepsleep-check verify && echo 60 | sudo tee /sys/kernel/sleeplyboys/deep_seconds
     sudo dmesg | grep -E 'sleeplyboys|PM: suspend|apple-sleep'
 
 The write requires CAP_SYS_ADMIN and CAP_WAKE_ALARM. The accepted interval

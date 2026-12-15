@@ -1,0 +1,6 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Run ldconfig only inside the temporary initramfs.
+set -eu
+[[ $1 == -r && $2 == "$TMPDIR"/dracut.*/initramfs && $3 == -f && $4 == /etc/ld.so.conf ]]
+exec bwrap --unshare-all --bind "$2" / --ro-bind /usr/bin/ldconfig /ldconfig --chdir / /ldconfig
